@@ -30,7 +30,8 @@ class FakeClient:
         out = []
         for t in texts:
             segs = protect._SEG_RE.findall(t)
-            ru = "перевод " + " ".join(f"⟦{s}⟧" for s in segs)
+            ru = "\n".join("перевод " + " ".join(f"⟦{s}⟧" for s in protect._SEG_RE.findall(ln))
+                           for ln in t.splitlines())
             out.append(self.mangle(ru) if self.mangle else ru)
         return out
 
@@ -54,6 +55,20 @@ class ProtectTest(unittest.TestCase):
         self.assertEqual(self.segs("1만5천원"), ["15 000 вон"])
         self.assertEqual(self.segs("월300만이상"), ["3 000 000 вон"])
         self.assertEqual(self.segs("５만원"), ["50 000 вон"])
+
+    def test_money_without_unit(self):
+        self.assertEqual(protect.protect("급여400이상 주야2교대").text,
+                         "급여 ⟦4 000 000 вон⟧이상 ⟦посменно в 2 смены (дневная и ночная чередуются)⟧")
+        self.assertEqual(self.segs("급여 350~400"), ["3 500 000–4 000 000 вон"])
+        self.assertEqual(self.segs("월 300 보장"), ["3 000 000 вон"])
+        self.assertEqual(self.segs("12월 300명 모집"), ["12", "300"])
+        self.assertEqual(self.segs("월 200시간"), ["200"])
+        self.assertEqual(self.segs("현대자동차 1차 협력업체"), ["поставщик первого уровня"])
+
+    def test_number_written_as_word_is_fine(self):
+        p = protect.protect("매월1회 휴무, 2명 모집")
+        self.assertEqual(protect.restore("Первый выходной раз в месяц, нужны двое", p.segments)[1], [])
+        self.assertTrue(protect.restore("Выходной, нужны люди", p.segments)[1])
 
     def test_phone_address_visa(self):
         self.assertEqual(self.segs("문의 010-1234-5678 / 031-123-4567"), ["010-1234-5678", "031-123-4567"])
@@ -184,7 +199,7 @@ class TranslatorTest(unittest.TestCase):
         self.assertEqual(len(client.calls), 1)                   # заголовок и описание одной пачкой
 
     def test_number_check_retries_then_marks_unverified(self):
-        client = FakeClient(mangle=lambda s: s.replace("⟦8⟧", "восемь"))
+        client = FakeClient(mangle=lambda s: s.replace("⟦8⟧", "много"))
         tr = Translator(self.store, client)
         stats = tr.translate_pending()
         self.assertEqual(stats["unverified"], 1)
@@ -192,6 +207,12 @@ class TranslatorTest(unittest.TestCase):
         ru = tr.job_ru(self.row)
         self.assertEqual(ru["unverified"], ["title"])
         self.assertEqual(len(client.calls), 2)                   # повторно лимит не тратится
+
+    def test_glued_lines_fail_the_check(self):
+        client = FakeClient(mangle=lambda s: s.replace("\n", " "))
+        tr = Translator(self.store, client)
+        ru = tr.job_ru(self.row, with_description=True)
+        self.assertEqual(ru["unverified"], ["description"])
 
     def test_quota_error_keeps_original(self):
         class Limited(FakeClient):

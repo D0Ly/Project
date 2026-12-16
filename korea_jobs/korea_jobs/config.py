@@ -26,6 +26,8 @@ ENV = {
 def load_settings(path: str | Path = "settings.ini") -> dict[str, str]:
     settings = dict(DEFAULTS)
     parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    if not Path(path).is_file() and Path(f"{path}.ini").is_file():
+        path = f"{path}.ini"  # Проводник Windows прячет расширение: settings.ini.ini
     if Path(path).is_file():
         parser.read(path, encoding="utf-8-sig")  # Блокнот Windows добавляет BOM
         if parser.has_section("translate"):

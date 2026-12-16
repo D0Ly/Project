@@ -171,7 +171,7 @@ def translate_test(translator: Translator) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="korea_jobs", description="Парсер вакансий 114114korea.com")
     p.add_argument("--db", default="jobs.sqlite3", help="файл базы SQLite")
-    p.add_argument("--pages", type=int, default=1, help="сколько страниц списка обойти (по 40 вакансий)")
+    p.add_argument("--pages", type=int, default=1, help="сколько страниц списка обойти (на странице сотни вакансий)")
     p.add_argument("--start-page", type=int, default=1)
     p.add_argument("--city1", default="", help="регион, как на сайте: 서울, 경기, 인천 ...")
     p.add_argument("--city2", default="", help="город/район: 안산시, 구로구 ...")
