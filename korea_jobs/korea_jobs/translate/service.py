@@ -12,13 +12,14 @@ import logging
 from typing import Any, Mapping
 
 from . import dictionary, protect
+from ..directions import DIRECTIONS
 from .gemini import DEFAULT_MODEL, GeminiClient, QuotaError, TranslationError
 from .hangul import has_hangul
 
 log = logging.getLogger(__name__)
 
 LANG = "ru"
-CACHE_VERSION = "2"        # поднять, если изменились правила перевода и кеш надо сбросить
+CACHE_VERSION = "3"        # поднять, если изменились правила перевода и кеш надо сбросить
 BATCH_ITEMS = 20
 BATCH_CHARS = 6000
 
@@ -76,12 +77,11 @@ class Translator:
             raw = [None] * len(texts)
         out: dict[str, tuple[str, str]] = {}
         for text, g, tr in zip(texts, guarded, raw):
-            clean, problems = protect.restore(tr, g.segments) if tr is not None else ("", ["нет ответа"])
+            clean, problems = _check(tr, g)
             if problems:
                 # Вторая попытка, уже отдельным запросом.
                 try:
-                    again = self.client.translate([g.text])[0]
-                    clean2, problems2 = protect.restore(again, g.segments) if again else ("", ["нет ответа"])
+                    clean2, problems2 = _check(self.client.translate([g.text])[0], g)
                 except QuotaError:
                     raise
                 except TranslationError as exc:
@@ -171,6 +171,9 @@ class Translator:
             return hit[0]
 
         out: dict[str, Any] = {"source": row["source"], "source_id": row["source_id"], "url": row["url"]}
+        keys = row.keys() if hasattr(row, "keys") else ()
+        out["direction"] = DIRECTIONS.get(row["direction"] or "", "") if "direction" in keys else ""
+        out["direction2"] = DIRECTIONS.get(row["direction2"] or "", "") if "direction2" in keys else ""
         out["title"] = machine("title", row["title"], row["title"]) if has_hangul(row["title"]) else row["title"]
         for name in dictionary.FIELDS:
             value = row[name]
@@ -195,6 +198,18 @@ class Translator:
     def _cached(self, texts: list[str]) -> dict[str, tuple[str, str]]:
         cached = self.store.get_translations([text_key(t) for t in texts])
         return {t: cached[text_key(t)] for t in texts if text_key(t) in cached}
+
+
+def _check(translated: str | None, guarded: protect.Protected) -> tuple[str, list[str]]:
+    """Проверка перевода: числа на месте, нет корейского, строки не склеены."""
+    if not translated:
+        return "", ["нет ответа"]
+    clean, problems = protect.restore(translated, guarded.segments)
+    src_lines = sum(1 for ln in guarded.text.splitlines() if ln.strip())
+    out_lines = sum(1 for ln in clean.splitlines() if ln.strip())
+    if src_lines >= 3 and out_lines < src_lines * 0.6:
+        problems.append(f"склеены строки: {out_lines} вместо {src_lines}")
+    return clean, problems
 
 
 def _dict_field(name: str, row: Mapping[str, Any]) -> tuple[str, bool]:

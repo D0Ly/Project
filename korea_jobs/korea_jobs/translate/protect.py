@@ -61,6 +61,12 @@ _PATTERNS: list[tuple[str, str]] = [
     ("money_mc", r"(?P<c1>\d+)\s*만\s*(?P<c2>\d+)\s*천" + _AFTER_UNIT),
     ("money_unit", r"(?P<u1>\d[\d,]*(?:\.\d+)?)\s*(?P<uu>만|천)" + _AFTER_UNIT),
     ("money_won", r"(?P<w1>\d[\d,]*(?:\.\d+)?)\s*원"),
+    # «급여400이상», «급여 350~400», «월 300»: сумма в 만원 без единицы.
+    ("money_bare", r"(?<![\d가-힣])(?P<bp>급여|월급여|월급|월수령|실수령액?|월평균|월)\s*(?P<b1>[1-9]\d{2})"
+                   r"(?:\s*[~\-–]\s*(?P<b2>[1-9]\d{2}))?"
+                   r"(?![\d,.:%]|\s*(?:만|천|원|시간|명|일|세|년|개|분|회|주|교대))"),
+    # «현대 1차 협력업체» — поставщик первого уровня
+    ("tier", r"(?P<tn>[123])\s*차\s*(?:협력\s*(?:업체|사)|벤더|밴더)"),
     ("shift", r"(?P<sj>\d)\s*조\s*(?P<sk>\d)\s*교대"),
     ("shift2", r"(?:주야\s*간?\s*)?(?P<s2>[23])\s*교대"),
     ("insurance", r"4\s*대\s*보험"),
@@ -84,6 +90,11 @@ def _render(m: re.Match) -> str:
         return f"{fmt_int(_num(g['u1']) * _MULT[g['uu']])} вон"
     if kind == "money_won":
         return f"{fmt_int(_num(g['w1']))} вон"
+    if kind == "money_bare":
+        lo = fmt_int(int(g["b1"]) * 10_000)
+        return f"{lo}–{fmt_int(int(g['b2']) * 10_000)} вон" if g["b2"] else f"{lo} вон"
+    if kind == "tier":
+        return f"поставщик {('первого', 'второго', 'третьего')[int(g['tn']) - 1]} уровня"
     if kind == "shift":
         j, k = int(g["sj"]), int(g["sk"])
         rest = " (день, ночь и выходной по очереди)" if (j, k) == (3, 2) else ""
@@ -123,9 +134,17 @@ def protect(text: str) -> Protected:
             return re.sub(r"\d+", lambda d: (segments.append(d.group(0)) or OPEN + d.group(0) + CLOSE),
                           m.group(0))
         segments.append(rendered)
-        return OPEN + rendered + CLOSE
+        prefix = (m.group("bp") + " ") if m.lastgroup == "money_bare" else ""
+        return prefix + OPEN + rendered + CLOSE
 
     return Protected(_RE.sub(repl, text), segments)
+
+
+_NUMBER_WORDS = {
+    "1": "один|одн|перв", "2": "два|две|дву|двое|втор", "3": "три|трёх|трех|трое|трет",
+    "4": "четыр|четвер|четвёр", "5": "пят", "6": "шест", "7": "сем|седьм", "8": "восем|восьм",
+    "9": "девят", "10": "десят",
+}
 
 
 def _key(seg: str) -> str:
@@ -143,6 +162,10 @@ def restore(translated: str, segments: list[str]) -> tuple[str, list[str]]:
         while n and seg in outside:
             outside = outside.replace(seg, " ", 1)
             n -= 1
+        # «1차» → «первичный», «2명» → «двое»: число словом тоже годится.
+        stems = _NUMBER_WORDS.get(seg)
+        if n and stems and re.search(r"(?<![а-яё])(?:" + stems + ")", outside.lower()):
+            n = 0
         if n:
             problems.append(f"потеряно: {seg}" + (f" ×{n}" if n > 1 else ""))
     for seg, n in (found - expected).items():
