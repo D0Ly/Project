@@ -27,6 +27,13 @@ python -m korea_jobs --pages 3 --city1 경기 --cate1 생산직
 python -m korea_jobs --max-jobs 5
 ```
 
+Посмотреть сохранённое, ничего не скачивая:
+
+```bash
+python -m korea_jobs --show        # последние 10 вакансий
+python -m korea_jobs --show 50
+```
+
 Параметры:
 
 | Параметр | Что делает |

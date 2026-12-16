@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 
@@ -46,6 +47,25 @@ def crawl(store: JobStore, http: PoliteSession, *, pages: int, start_page: int =
     return stats
 
 
+def show(store: JobStore, limit: int) -> None:
+    """Напечатать последние сохранённые вакансии."""
+    rows = store.latest(limit)
+    if not rows:
+        print("В базе пока нет вакансий.")
+        return
+    for r in rows:
+        print("=" * 70)
+        print(f"{r['title']}")
+        print(f"Регион:   {r['region'] or '-'}    Отрасль: {r['category'] or '-'}")
+        print(f"Оплата:   {r['pay'] or '-'}    Часы: {r['work_hours'] or '-'}")
+        print(f"Компания: {r['company'] or '-'}")
+        print(f"Теги:     {', '.join(json.loads(r['tags'])) or '-'}")
+        print(f"Дата:     {r['posted_at'] or '-'}")
+        print(f"Ссылка:   {r['url']}")
+    print("=" * 70)
+    print(f"Показано {len(rows)} из {store.count()}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="korea_jobs", description="Парсер вакансий 114114korea.com")
     p.add_argument("--db", default="jobs.sqlite3", help="файл базы SQLite")
@@ -60,8 +80,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--refresh", action="store_true", help="перекачать и уже сохранённые вакансии")
     p.add_argument("--delay", type=float, default=2.0, help="минимальная пауза между запросами, сек")
     p.add_argument("--delay-max", type=float, default=None, help="максимальная пауза (по умолчанию delay*2)")
+    p.add_argument("--show", type=int, nargs="?", const=10, default=None, metavar="N",
+                   help="ничего не скачивать, показать последние N вакансий из базы (по умолчанию 10)")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
+
+    if args.show is not None:
+        for stream in (sys.stdout, sys.stderr):  # корейский текст в консоли Windows
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        store = JobStore(args.db)
+        try:
+            show(store, args.show)
+        finally:
+            store.close()
+        return 0
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
