@@ -119,14 +119,36 @@ class JobStore:
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
 
-    def latest(self, limit: int = 10, direction: str | None = None) -> list[sqlite3.Row]:
-        """Последние вакансии; direction — код направления (основного или второго)."""
-        where, args = "", []
+    def latest(self, limit: int = 10, direction: str | None = None,
+               places: list[tuple[str, str | None]] | None = None) -> list[sqlite3.Row]:
+        """Последние вакансии.
+
+        direction — код направления (основного или второго);
+        places — список (region1, region2 или None): вакансии из любого из этих мест.
+        """
+        where: list[str] = []
+        args: list[str] = []
         if direction:
-            where, args = "WHERE direction = ? OR direction2 = ?", [direction, direction]
+            where.append("(direction = ? OR direction2 = ?)")
+            args += [direction, direction]
+        if places is not None:
+            parts = []
+            for region1, region2 in places:
+                if region2:
+                    parts.append("(region1 = ? AND region2 = ?)")
+                    args += [region1, region2]
+                else:
+                    parts.append("region1 = ?")
+                    args.append(region1)
+            where.append("(" + " OR ".join(parts) + ")" if parts else "0")
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
         return self.conn.execute(
-            f"SELECT * FROM jobs {where} ORDER BY first_seen_at DESC, id DESC LIMIT ?", (*args, limit)
+            f"SELECT * FROM jobs {clause} ORDER BY first_seen_at DESC, id DESC LIMIT ?", (*args, limit)
         ).fetchall()
+
+    def region_counts(self) -> list[tuple[str | None, str | None, int]]:
+        return [tuple(r) for r in self.conn.execute(
+            "SELECT region1, region2, COUNT(*) FROM jobs GROUP BY region1, region2 ORDER BY 3 DESC")]
 
     # ---------- направления работ ----------
 
