@@ -18,20 +18,23 @@ log = logging.getLogger("korea_jobs")
 
 def crawl(store: JobStore, http: PoliteSession, *, pages: int, start_page: int = 1,
           max_jobs: int | None = None, refresh: bool = False,
-          translator: Translator | None = None, **filters: str) -> dict[str, int]:
+          translator: Translator | None = None, daily_limit: int = 0,
+          fresh_days: int | None = None, **filters: str) -> dict[str, int]:
     stats = {"pages": 0, "seen": 0, "new": 0, "updated": 0, "skipped": 0, "errors": 0}
+    publish = {"daily_limit": daily_limit, "fresh_days": fresh_days}
     _crawl(store, http, stats, pages=pages, start_page=start_page,
-           max_jobs=max_jobs, refresh=refresh, translator=translator, **filters)
-    translate_new(translator)
+           max_jobs=max_jobs, refresh=refresh, translator=translator, publish=publish, **filters)
+    translate_new(translator, **publish)
     return stats
 
 
-def translate_new(translator: Translator | None, limit: int | None = None) -> dict[str, int] | None:
-    """Перевести заголовки (и описания в режиме eager) новых вакансий."""
-    if translator is None or translator.client is None:
+def translate_new(translator: Translator | None, *, daily_limit: int = 0,
+                  fresh_days: int | None = None) -> dict[str, int] | None:
+    """Перевести новые вакансии (в пределах дневного лимита) и открыть их в боте."""
+    if translator is None:
         return None
     try:
-        stats = translator.translate_pending(limit)
+        stats = translator.publish(daily_limit, fresh_days=fresh_days)
     except TranslationError as exc:
         # Лимит или сеть: вакансии уже сохранены, перевод доделается при следующем запуске.
         log.warning("Перевод отложен: %s", exc)
@@ -39,6 +42,12 @@ def translate_new(translator: Translator | None, limit: int | None = None) -> di
         return None
     if stats["texts"]:
         log.info("Переведено строк: %d из %d", stats["translated"], stats["texts"])
+    if stats["published"]:
+        log.info("Опубликовано в боте: %d", stats["published"])
+    if stats["over_limit"]:
+        log.info("Дневной лимит (%d) исчерпан, ждут завтра: %d", daily_limit, stats["over_limit"])
+    if translator.client is None:
+        return stats
     try:
         asked = directions.classify_pending(translator.store, translator.client)
         if asked:
@@ -50,10 +59,11 @@ def translate_new(translator: Translator | None, limit: int | None = None) -> di
 
 def _crawl(store: JobStore, http: PoliteSession, stats: dict[str, int], *, pages: int,
            start_page: int, max_jobs: int | None, refresh: bool,
-           translator: Translator | None, **filters: str) -> dict[str, int]:
+           translator: Translator | None, publish: dict | None = None,
+           **filters: str) -> dict[str, int]:
     for page in range(start_page, start_page + pages):
         if page > start_page:
-            translate_new(translator)  # заголовки предыдущей страницы одной пачкой
+            translate_new(translator, **(publish or {}))  # предыдущая страница пачками
         url = k114114.list_url(page=page, **filters)
         items = k114114.parse_list(http.get_text(url))
         stats["pages"] += 1
@@ -86,6 +96,22 @@ def _crawl(store: JobStore, http: PoliteSession, stats: dict[str, int], *, pages
             if max_jobs and stats["new"] + stats["updated"] >= max_jobs:
                 return stats
     return stats
+
+
+def setup_logging(path: str | None = None, *, verbose: bool = False) -> None:
+    """Журнал в консоль и, если задан path, в файл (не больше 3 файлов по 2 МБ)."""
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:          # pythonw.exe запускается без консоли
+        handlers.append(logging.StreamHandler())
+    if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(RotatingFileHandler(path, maxBytes=2_000_000, backupCount=2, encoding="utf-8"))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers or None,
+                        format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S" if path else "%H:%M:%S", force=True)
 
 
 def _line(label: str, value: str | None) -> str:
@@ -230,14 +256,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="вместе с --translate: перевести и описания, не дожидаясь первого показа")
     p.add_argument("--no-translate", action="store_true", help="при обходе не обращаться к переводчику")
     p.add_argument("--translate-test", action="store_true", help="проверить ключ переводчика на одной фразе")
+    p.add_argument("--log", metavar="ФАЙЛ", default=None,
+                   help="писать журнал в файл (для запуска по расписанию без окна)")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
     for stream in (sys.stdout, sys.stderr):  # корейский и русский текст в консоли Windows
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    setup_logging(args.log, verbose=args.verbose)
     try:
         settings = load_settings(args.config)
     except ValueError as exc:
@@ -283,10 +310,12 @@ def main(argv: list[str] | None = None) -> int:
                 if translator.client is None:
                     print("Ключ не задан. Впишите gemini_api_key в settings.ini (образец: settings.example.ini).")
                     return 1
-                stats = translator.translate_pending(
+                stats = translator.publish(
+                    int(float(settings["daily_jobs"])), fresh_days=int(float(settings["fresh_days"])),
                     descriptions=True if args.with_descriptions else None)
-                print(f"Вакансий к переводу: {stats['jobs']}, строк: {stats['texts']}, "
-                      f"переведено: {stats['translated']}, без проверки чисел: {stats['unverified']}")
+                print(f"Строк к переводу: {stats['texts']}, переведено: {stats['translated']}, "
+                      f"опубликовано в боте: {stats['published']}, "
+                      f"сверх дневного лимита: {stats['over_limit']}")
                 return 0
             if args.job:
                 return show_job(store, translator, args.job, original=args.ko)
@@ -308,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         stats = crawl(store, http, pages=args.pages, start_page=args.start_page,
                       max_jobs=args.max_jobs, refresh=args.refresh, translator=translator,
+                      daily_limit=int(float(settings["daily_jobs"])),
+                      fresh_days=int(float(settings["fresh_days"])),
                       city1=args.city1, city2=args.city2, cate1=args.cate1,
                       cate2=args.cate2, keyword=args.keyword)
         log.info("Готово: страниц %(pages)d, в списке %(seen)d, новых %(new)d, "

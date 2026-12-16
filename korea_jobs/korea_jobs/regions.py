@@ -43,11 +43,14 @@ class Place:
     korean: set[str] = field(default_factory=set)
 
 
-def places(store) -> tuple[dict[str, Place], dict[tuple[str, str], Place]]:
-    """Все места из базы: (регионы по ключу, города по ключу). Строится из самих вакансий."""
+def places(store, **filters) -> tuple[dict[str, Place], dict[tuple[str, str], Place]]:
+    """Все места из базы: (регионы по ключу, города по ключу). Строится из самих вакансий.
+
+    filters передаются в store.region_counts (например ready=True для бота).
+    """
     region_places: dict[str, Place] = {}
     city_places: dict[tuple[str, str], Place] = {}
-    for region1, region2, count in store.region_counts():
+    for region1, region2, count in store.region_counts(**filters):
         if not region1:
             continue
         k1, k2 = canonical(region1, region2)
