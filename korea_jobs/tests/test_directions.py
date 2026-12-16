@@ -41,6 +41,37 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(directions.classify("헤어 스타일리스트 모집", "미용")[0], "other")
         self.assertEqual(directions.classify("식당 홀 직원 구함", "서비스직")[0], "food")
 
+    def test_cases_from_live_data(self):
+        cases = [
+            ("35세이하/월400이상/F비자만/자동차브레이크자동화공장/제전복/2교대", "생산직", "factory"),
+            ("남동,서구,미추홀구,김포,부평/30개이상의업무/주간,교대,입식,좌식", "생산직", "factory"),
+            ("화장품 용기 제조 및 해산물 밀키트 제조 여사원 모집", "생산직", "factory"),
+            ("월 450만원 기사 모집", "물류", "driving"),
+            ("공덕 양꼬치집 주방보조380 홀서빙380.알바 구합니다", "외식·식음료", "food"),
+            ("급급급 거제 조선소 초보가능 일자리 포설 결선", "생산직", "shipyard"),
+            ("일급최대23만원/익일지급/송도 물류센터 상하차 알바모집", "생산직", "warehouse"),
+            ("상조영업 및 TM 영업 모집", "상담·영업", "other"),
+        ]
+        for title, category, expected in cases:
+            self.assertEqual(directions.classify(title, category)[0], expected, title)
+
+    def test_rules_change_reclassifies_existing_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp) / "v.sqlite3")
+            try:
+                job = k114114.parse_view(VIEW_HTML, 1)
+                job.title, job.category = "조선소 용접", "생산직"
+                store.save(job)
+                directions.classify_rules(store)
+                row = store.get(k114114.SOURCE, "1")
+                store.set_direction(row["id"], "food", None, "rules")      # разметка старыми правилами
+                self.assertEqual(directions.classify_rules(store), 0)       # правила те же: не трогаем
+                store.conn.execute("PRAGMA user_version = 1")
+                self.assertEqual(directions.classify_rules(store), 1)
+                self.assertEqual(store.get(k114114.SOURCE, "1")["direction"], "shipyard")
+            finally:
+                store.close()
+
     def test_second_direction(self):
         self.assertEqual(directions.classify("거제 조선소 용접사 모집", "생산직"), ("shipyard", "factory"))
         self.assertEqual(directions.classify("양돈농장 관리자", "기타"), ("livestock", None))
