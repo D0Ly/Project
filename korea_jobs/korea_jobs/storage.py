@@ -41,6 +41,17 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_first_seen ON jobs (first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_region ON jobs (region1, region2);
 CREATE INDEX IF NOT EXISTS idx_jobs_category ON jobs (category);
+
+-- Кеш машинных переводов. Ключ — хеш исходного текста, поэтому перевод
+-- сам перестаёт подходить, если объявление изменилось, и повторно
+-- размещённые объявления с тем же текстом не переводятся заново.
+CREATE TABLE IF NOT EXISTS translations (
+    src_hash   TEXT PRIMARY KEY,
+    text       TEXT NOT NULL,
+    engine     TEXT NOT NULL,              -- например gemini:gemini-3.5-flash-lite
+    status     TEXT NOT NULL DEFAULT 'ok', -- ok | unverified (не прошёл проверку чисел)
+    created_at TEXT NOT NULL
+);
 """
 
 COLUMNS = [
@@ -106,3 +117,40 @@ class JobStore:
         return self.conn.execute(
             "SELECT * FROM jobs ORDER BY first_seen_at DESC, id DESC LIMIT ?", (limit,)
         ).fetchall()
+
+    def get(self, source: str, source_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM jobs WHERE source = ? AND source_id = ?", (source, str(source_id))
+        ).fetchone()
+
+    # ---------- кеш переводов ----------
+
+    def get_translations(self, hashes: list[str]) -> dict[str, tuple[str, str]]:
+        """{хеш: (перевод, статус)} для тех хешей, что есть в кеше."""
+        out: dict[str, tuple[str, str]] = {}
+        hashes = list(dict.fromkeys(hashes))
+        for i in range(0, len(hashes), 500):
+            chunk = hashes[i:i + 500]
+            marks = ", ".join("?" * len(chunk))
+            for row in self.conn.execute(
+                f"SELECT src_hash, text, status FROM translations WHERE src_hash IN ({marks})", chunk
+            ):
+                out[row["src_hash"]] = (row["text"], row["status"])
+        return out
+
+    def missing_translations(self, by_hash: dict[str, str]) -> list[str]:
+        """Из {хеш: текст} вернуть тексты, которых в кеше ещё нет."""
+        have = self.get_translations(list(by_hash))
+        return [text for h, text in by_hash.items() if h not in have]
+
+    def put_translation(self, src_hash: str, text: str, engine: str, status: str = "ok") -> None:
+        self.conn.execute(
+            "INSERT INTO translations (src_hash, text, engine, status, created_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (src_hash) DO UPDATE SET text = excluded.text, engine = excluded.engine, "
+            "status = excluded.status, created_at = excluded.created_at",
+            (src_hash, text, engine, status, _now()),
+        )
+        self.conn.commit()
+
+    def count_translations(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0]

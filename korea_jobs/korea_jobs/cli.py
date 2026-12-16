@@ -6,17 +6,47 @@ import json
 import logging
 import sys
 
+from .config import load_settings
 from .http import PoliteSession
 from .sources import k114114
 from .storage import JobStore
+from .translate import Translator, TranslationError, build_translator
 
 log = logging.getLogger("korea_jobs")
 
 
 def crawl(store: JobStore, http: PoliteSession, *, pages: int, start_page: int = 1,
-          max_jobs: int | None = None, refresh: bool = False, **filters: str) -> dict[str, int]:
+          max_jobs: int | None = None, refresh: bool = False,
+          translator: Translator | None = None, **filters: str) -> dict[str, int]:
     stats = {"pages": 0, "seen": 0, "new": 0, "updated": 0, "skipped": 0, "errors": 0}
+    _crawl(store, http, stats, pages=pages, start_page=start_page,
+           max_jobs=max_jobs, refresh=refresh, translator=translator, **filters)
+    translate_new(translator)
+    return stats
+
+
+def translate_new(translator: Translator | None, limit: int | None = None) -> dict[str, int] | None:
+    """Перевести заголовки (и описания в режиме eager) новых вакансий."""
+    if translator is None or translator.client is None:
+        return None
+    try:
+        stats = translator.translate_pending(limit)
+    except TranslationError as exc:
+        # Лимит или сеть: вакансии уже сохранены, перевод доделается при следующем запуске.
+        log.warning("Перевод отложен: %s", exc)
+        translator.client = None
+        return None
+    if stats["texts"]:
+        log.info("Переведено строк: %d из %d", stats["translated"], stats["texts"])
+    return stats
+
+
+def _crawl(store: JobStore, http: PoliteSession, stats: dict[str, int], *, pages: int,
+           start_page: int, max_jobs: int | None, refresh: bool,
+           translator: Translator | None, **filters: str) -> dict[str, int]:
     for page in range(start_page, start_page + pages):
+        if page > start_page:
+            translate_new(translator)  # заголовки предыдущей страницы одной пачкой
         url = k114114.list_url(page=page, **filters)
         items = k114114.parse_list(http.get_text(url))
         stats["pages"] += 1
@@ -47,23 +77,95 @@ def crawl(store: JobStore, http: PoliteSession, *, pages: int, start_page: int =
     return stats
 
 
-def show(store: JobStore, limit: int) -> None:
-    """Напечатать последние сохранённые вакансии."""
+def _line(label: str, value: str | None) -> str:
+    return f"{label:<10}{value or '-'}"
+
+
+def print_job(row, ru: dict, *, original: bool = False) -> None:
+    print("=" * 70)
+    print(ru["title"])
+    if original and ru["title"] != row["title"]:
+        print(row["title"])
+    print(_line("Регион:", ru["region"]) + f"    Отрасль: {ru['category'] or '-'}")
+    print(_line("Оплата:", ru["pay"]) + f"    Часы: {ru['work_hours'] or '-'}")
+    print(_line("Компания:", row["company"]))
+    reqs = [f"{name}: {ru[key]}" for name, key in
+            (("опыт", "experience"), ("пол", "gender"), ("возраст", "age")) if ru[key]]
+    print(_line("Условия:", "; ".join(reqs)))
+    print(_line("Теги:", ", ".join(ru["tags"])))
+    print(_line("Дата:", row["posted_at"]))
+    print(_line("Ссылка:", row["url"]))
+    if ru["description"] is not None:
+        print("-" * 70)
+        print(ru["description"])
+        if original and ru["description"] != row["description"]:
+            print("-" * 70)
+            print(row["description"])
+    if ru["unverified"]:
+        print("! Перевод не прошёл проверку чисел, сверьтесь с оригиналом по ссылке.")
+    if ru["error"]:
+        print(f"! {ru['error']}")
+    elif ru["description"] is not None and ru["untranslated"]:
+        print("! Часть текста осталась на корейском: переводчик не настроен (см. settings.example.ini).")
+
+
+def show(store: JobStore, limit: int, translator: Translator | None = None, *, original: bool = False) -> None:
+    """Напечатать последние сохранённые вакансии по-русски (без запросов к переводчику)."""
     rows = store.latest(limit)
     if not rows:
         print("В базе пока нет вакансий.")
         return
+    translator = translator or Translator(store)
+    pending = 0
     for r in rows:
-        print("=" * 70)
-        print(f"{r['title']}")
-        print(f"Регион:   {r['region'] or '-'}    Отрасль: {r['category'] or '-'}")
-        print(f"Оплата:   {r['pay'] or '-'}    Часы: {r['work_hours'] or '-'}")
-        print(f"Компания: {r['company'] or '-'}")
-        print(f"Теги:     {', '.join(json.loads(r['tags'])) or '-'}")
-        print(f"Дата:     {r['posted_at'] or '-'}")
-        print(f"Ссылка:   {r['url']}")
+        ru = translator.job_ru(r, allow_machine=False)
+        pending += bool(ru["untranslated"])
+        print_job(r, ru, original=original)
     print("=" * 70)
     print(f"Показано {len(rows)} из {store.count()}")
+    if pending:
+        print(f"Без машинного перевода: {pending}. Запустите python -m korea_jobs --translate")
+
+
+def show_job(store: JobStore, translator: Translator, source_id: str, *, original: bool = False) -> int:
+    """Полная карточка с описанием. Описание переводится при первом показе и кешируется."""
+    row = store.get(k114114.SOURCE, source_id)
+    if row is None:
+        print(f"Вакансии {source_id} в базе нет.")
+        return 1
+    print_job(row, translator.job_ru(row, with_description=True), original=original)
+    print("=" * 70)
+    return 0
+
+
+def translate_test(translator: Translator) -> int:
+    """Проверка ключа: перевести одну фразу и показать доступные модели."""
+    client = translator.client
+    if client is None:
+        print("Ключ не задан. Впишите gemini_api_key в settings.ini (образец: settings.example.ini).")
+        return 1
+    sample = "주야 2교대, 월급 300만원 이상, 기숙사 제공, F-4 가능"
+    print(f"Модель: {client.model}")
+    try:
+        ru = translator.job_ru({
+            "source": "test", "source_id": "0", "url": "", "title": sample, "category": None,
+            "region": None, "pay": None, "pay_amount": None, "pay_unit": None, "work_hours": None,
+            "experience": None, "gender": None, "age": None, "tags": "[]", "description": "",
+        })
+        if ru["error"]:
+            raise TranslationError(ru["error"])
+        print(f"{sample}\n→ {ru['title']}")
+        print("Проверка чисел: " + ("не пройдена" if ru["unverified"] else "пройдена"))
+        return 0
+    except TranslationError as exc:
+        print(f"Ошибка: {exc}")
+        try:
+            models = client.list_models()
+        except TranslationError as exc2:
+            print(f"Список моделей получить не удалось: {exc2}")
+        else:
+            print("Модели, доступные вашему ключу:\n  " + "\n  ".join(models))
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,28 +184,63 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--delay-max", type=float, default=None, help="максимальная пауза (по умолчанию delay*2)")
     p.add_argument("--show", type=int, nargs="?", const=10, default=None, metavar="N",
                    help="ничего не скачивать, показать последние N вакансий из базы (по умолчанию 10)")
+    p.add_argument("--job", metavar="ID", default=None,
+                   help="показать одну вакансию с описанием по-русски (описание переводится при первом показе)")
+    p.add_argument("--ko", action="store_true", help="в --show и --job печатать и корейский оригинал")
+    p.add_argument("--config", default="settings.ini", help="файл настроек перевода")
+    p.add_argument("--translate", action="store_true",
+                   help="ничего не скачивать, перевести то, что ещё не переведено")
+    p.add_argument("--with-descriptions", action="store_true",
+                   help="вместе с --translate: перевести и описания, не дожидаясь первого показа")
+    p.add_argument("--no-translate", action="store_true", help="при обходе не обращаться к переводчику")
+    p.add_argument("--translate-test", action="store_true", help="проверить ключ переводчика на одной фразе")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
-    if args.show is not None:
-        for stream in (sys.stdout, sys.stderr):  # корейский текст в консоли Windows
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):  # корейский и русский текст в консоли Windows
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    try:
+        settings = load_settings(args.config)
+    except ValueError as exc:
+        print(exc)
+        return 2
+
+    if args.show is not None or args.job or args.translate or args.translate_test:
         store = JobStore(args.db)
         try:
-            show(store, args.show)
+            translator = build_translator(store, settings)
+            if args.translate_test:
+                return translate_test(translator)
+            if args.translate:
+                if translator.client is None:
+                    print("Ключ не задан. Впишите gemini_api_key в settings.ini (образец: settings.example.ini).")
+                    return 1
+                stats = translator.translate_pending(
+                    descriptions=True if args.with_descriptions else None)
+                print(f"Вакансий к переводу: {stats['jobs']}, строк: {stats['texts']}, "
+                      f"переведено: {stats['translated']}, без проверки чисел: {stats['unverified']}")
+                return 0
+            if args.job:
+                return show_job(store, translator, args.job, original=args.ko)
+            show(store, args.show, translator, original=args.ko)
+        except TranslationError as exc:
+            print(f"Перевод остановлен: {exc}")
+            return 1
         finally:
             store.close()
         return 0
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-
     http = PoliteSession(min_delay=args.delay, max_delay=args.delay_max or args.delay * 2)
     store = JobStore(args.db)
+    translator = None if args.no_translate else build_translator(store, settings)
+    if translator is not None and translator.client is None:
+        log.info("Ключ переводчика не задан: сохраняю без машинного перевода (см. settings.example.ini)")
     try:
         stats = crawl(store, http, pages=args.pages, start_page=args.start_page,
-                      max_jobs=args.max_jobs, refresh=args.refresh,
+                      max_jobs=args.max_jobs, refresh=args.refresh, translator=translator,
                       city1=args.city1, city2=args.city2, cate1=args.cate1,
                       cate2=args.cate2, keyword=args.keyword)
         log.info("Готово: страниц %(pages)d, в списке %(seen)d, новых %(new)d, "
