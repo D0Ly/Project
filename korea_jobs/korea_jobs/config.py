@@ -13,7 +13,7 @@ DEFAULTS = {
     "provider": "gemini",        # gemini | none
     "gemini_api_key": "",
     "gemini_model": "",          # пусто — модель по умолчанию
-    "descriptions": "lazy",      # lazy — переводить описание при первом показе; eager — сразу
+    "descriptions": "eager",     # eager — переводить описания сразу, пачками; lazy — при первом показе
     "min_interval": "4.5",       # пауза между запросами к переводчику, сек
 }
 ENV = {

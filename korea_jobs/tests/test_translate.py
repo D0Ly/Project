@@ -310,7 +310,7 @@ class ConfigAndCliTest(unittest.TestCase):
             path.write_text("[translate]\ndescriptions = sometimes\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_settings(path)
-            self.assertEqual(load_settings(Path(tmp) / "нет.ini")["descriptions"], "lazy")
+            self.assertEqual(load_settings(Path(tmp) / "нет.ini")["descriptions"], "eager")
 
     def test_show_without_key(self):
         with tempfile.TemporaryDirectory() as tmp:
