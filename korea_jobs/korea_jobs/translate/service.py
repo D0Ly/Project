@@ -226,4 +226,4 @@ def build_translator(store, settings: Mapping[str, str]) -> Translator:
     if provider == "gemini" and key:
         client = GeminiClient(key, settings.get("gemini_model") or DEFAULT_MODEL,
                               min_interval=float(settings.get("min_interval") or 4.5))
-    return Translator(store, client, descriptions=(settings.get("descriptions") or "lazy").lower())
+    return Translator(store, client, descriptions=(settings.get("descriptions") or "eager").lower())

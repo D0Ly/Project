@@ -63,14 +63,14 @@ python -m korea_jobs --job 915970      # одна вакансия с полны
 3. Скопируйте `settings.example.ini` под именем `settings.ini` (в папке, откуда запускаете парсер) и впишите ключ в строку `gemini_api_key =`.
 4. Проверьте: `python -m korea_jobs --translate-test`. Команда переведёт одну фразу. Если модель по умолчанию вашему ключу недоступна, она покажет список доступных, одну из них впишите в `gemini_model`.
 
-Лимиты бесплатного тарифа Google показывает на странице <https://aistudio.google.com/rate-limit>. Они небольшие (у моделей Flash-Lite сотни запросов в день, у старших Flash десятки), поэтому заголовки отправляются пачками по 20 штук в одном запросе, а описания по умолчанию переводятся только когда вакансию открыли. На бесплатном тарифе Google может использовать отправленный текст для улучшения своих моделей; объявления и так публичные.
+Лимиты бесплатного тарифа Google показывает на странице <https://aistudio.google.com/rate-limit>. Они небольшие (у моделей Flash-Lite сотни запросов в день, у старших Flash десятки), поэтому всё отправляется пачками: заголовки по 20 штук в одном запросе, описания по несколько штук (до 6000 знаков на запрос). На бесплатном тарифе Google может использовать отправленный текст для улучшения своих моделей; объявления и так публичные.
 
 ### Команды
 
 ```bash
-python -m korea_jobs --pages 2                        # обход: новые заголовки переводятся сразу
+python -m korea_jobs --pages 2                        # обход: новые заголовки и описания переводятся сразу
 python -m korea_jobs --translate                      # доперевести то, что ещё не переведено
-python -m korea_jobs --translate --with-descriptions  # и все описания тоже
+python -m korea_jobs --translate --with-descriptions  # описания тоже, даже если в настройках lazy
 python -m korea_jobs --pages 2 --no-translate         # обход без обращений к переводчику
 ```
 
@@ -83,7 +83,7 @@ python -m korea_jobs --pages 2 --no-translate         # обход без обр
 | `provider` | `gemini` или `none` (только словарь) |
 | `gemini_api_key` | ключ; можно задать и переменной окружения `GEMINI_API_KEY` |
 | `gemini_model` | одна или несколько моделей через запятую; следующая берётся, если предыдущая перегружена или исчерпала лимит. По умолчанию `gemini-3.1-flash-lite, gemini-3.5-flash-lite` |
-| `descriptions` | `lazy`: описание переводится при первом открытии вакансии и запоминается; `eager`: сразу после парсинга |
+| `descriptions` | `eager` (по умолчанию): описания переводятся сразу после парсинга, по несколько в одном запросе; `lazy`: по одному, при первом открытии вакансии |
 | `min_interval` | пауза между запросами к переводчику, секунд |
 
 ### Что защищает от ошибок перевода
@@ -105,7 +105,7 @@ from korea_jobs.translate import build_translator
 store = JobStore("jobs.sqlite3")
 translator = build_translator(store, load_settings())
 row = store.get("114114korea", "915970")
-ru = translator.job_ru(row, with_description=True)   # описание переведётся при первом вызове
+ru = translator.job_ru(row, with_description=True)   # если описание ещё не переведено, переведётся сейчас
 ru["title"], ru["pay"], ru["tags"], ru["description"]
 ```
 
