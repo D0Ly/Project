@@ -127,6 +127,21 @@ python -m korea_jobs --classify                      # определить за
 
 Правила лежат в `korea_jobs/directions.py`. В базе это поля `direction`, `direction2` (коды: `factory`, `construction`, `shipyard`, `sea`, `fields`, `livestock`, `warehouse`, `food`, `lodging`, `cleaning`, `driving`, `other`) и `direction_source` (`rules`, `gemini` или `default`).
 
+## Регионы и города
+
+Без фильтров парсер обходит вакансии по всей Корее. У каждой вакансии сохранены регион (`region1`: `경기`, `서울`) и город или район (`region2`: `안산시`, `구로구`).
+
+```bash
+python -m korea_jobs --regions                            # сколько вакансий в каждом регионе и городе
+python -m korea_jobs --show 20 --region Ансан             # по городу; можно и по-корейски: 안산
+python -m korea_jobs --show 20 --region Кёнгидо           # по всему региону
+python -m korea_jobs --show 20 --region Ансан --direction Завод
+```
+
+Список мест нигде заранее не прописан: он строится из самих вакансий, новый город появляется в нём с первой же вакансией. Разные написания одного места склеиваются (`경기도 안산` и `경기 안산시`, `서울특별시` и `서울`, лишние пробелы), правило в `regions.canonical`.
+
+Название можно писать не полностью («анс»). Если одно имя носят два места (город Кванджу в Кёнгидо и город-метрополия Кванджу), показываются оба. Для бота: `regions.find(store, "Ансан")` возвращает список мест, `store.latest(limit, direction, places)` фильтрует по ним.
+
 ## Как это работает
 
 1. Загружается страница списка `job_list.php?page=N&city1=…&cate1=…`.

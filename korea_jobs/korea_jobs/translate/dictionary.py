@@ -146,7 +146,7 @@ def region(value: str | None) -> tuple[str, bool]:
             out.append(p)
             continue
         suffix = ""
-        if len(p) > 2 and p[-1] in _UNIT_SUFFIX:
+        if (len(p) > 2 or p.endswith("구")) and p[-1] in _UNIT_SUFFIX:  # «북구» → «Пук-гу»
             suffix, p = _UNIT_SUFFIX[p[-1]], p[:-1]
         out.append(transliterate(p) + suffix)
     return ", ".join(out), True

@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 
-from . import directions
+from . import directions, regions
 from .config import load_settings
 from .http import PoliteSession
 from .sources import k114114
@@ -128,12 +128,20 @@ def show_directions(store: JobStore) -> None:
     print(f"{'Всего':<22}{store.count():>5}")
 
 
+def show_regions(store: JobStore) -> None:
+    for region, total, cities in regions.summary(store):
+        print(f"{region} — {total}")
+        for city, count in cities:
+            print(f"    {city:<24}{count:>5}")
+    print(f"Всего: {store.count()}")
+
+
 def show(store: JobStore, limit: int, translator: Translator | None = None, *, original: bool = False,
-         direction: str | None = None) -> None:
+         direction: str | None = None, places: list | None = None) -> None:
     """Напечатать последние сохранённые вакансии по-русски (без запросов к переводчику)."""
-    rows = store.latest(limit, direction)
+    rows = store.latest(limit, direction, places)
     if not rows:
-        print("В базе пока нет вакансий.")
+        print("Таких вакансий в базе нет." if (direction or places is not None) else "В базе пока нет вакансий.")
         return
     translator = translator or Translator(store)
     pending = 0
@@ -208,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="показать одну вакансию с описанием по-русски (описание переводится при первом показе)")
     p.add_argument("--direction", metavar="РАЗДЕЛ", default=None,
                    help="вместе с --show: только одно направление, например Завод, Стройка, Корабелка")
+    p.add_argument("--region", metavar="МЕСТО", default=None,
+                   help="вместе с --show: только регион или город, по-русски или по-корейски (Ансан, 안산, Кёнгидо)")
+    p.add_argument("--regions", action="store_true", help="сколько вакансий в каждом регионе и городе")
     p.add_argument("--directions", action="store_true", help="сколько вакансий в каждом направлении")
     p.add_argument("--classify", action="store_true",
                    help="заново определить направления всех вакансий (после изменения правил)")
@@ -240,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if (args.show is not None or args.job or args.translate or args.translate_test
-            or args.directions or args.classify):
+            or args.directions or args.classify or args.regions or args.region or args.direction):
         store = JobStore(args.db)
         try:
             translator = build_translator(store, settings)
@@ -255,6 +266,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.directions or args.classify:
                 show_directions(store)
                 return 0
+            if args.regions:
+                show_regions(store)
+                return 0
+            places = None
+            if args.region:
+                found = regions.find_places(store, args.region)
+                if not found:
+                    print(f"Места «{args.region}» среди вакансий нет. Список: python -m korea_jobs --regions")
+                    return 1
+                print("Место: " + "; ".join(", ".join(filter(None, [pl.region, pl.city])) for pl in found))
+                places = regions.find(store, args.region)
             if args.translate_test:
                 return translate_test(translator)
             if args.translate:
@@ -268,7 +290,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.job:
                 return show_job(store, translator, args.job, original=args.ko)
-            show(store, args.show, translator, original=args.ko, direction=direction)
+            show(store, args.show if args.show is not None else 10, translator, original=args.ko,
+                 direction=direction, places=places)
         except TranslationError as exc:
             print(f"Перевод остановлен: {exc}")
             return 1
