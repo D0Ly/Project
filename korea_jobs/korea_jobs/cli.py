@@ -271,11 +271,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             places = None
             if args.region:
-                places = regions.find(store, args.region)
-                if not places:
+                found = regions.find_places(store, args.region)
+                if not found:
                     print(f"Места «{args.region}» среди вакансий нет. Список: python -m korea_jobs --regions")
                     return 1
-                print("Место: " + "; ".join(", ".join(filter(None, regions.names(*pl))) for pl in places))
+                print("Место: " + "; ".join(", ".join(filter(None, [pl.region, pl.city])) for pl in found))
+                places = regions.find(store, args.region)
             if args.translate_test:
                 return translate_test(translator)
             if args.translate:
