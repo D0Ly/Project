@@ -62,8 +62,8 @@ class ProtectTest(unittest.TestCase):
         self.assertEqual(self.segs("E1 설비"), ["1"])
 
     def test_jargon_with_numbers(self):
-        self.assertEqual(self.segs("주야 2교대"), ["2 смены (день/ночь)"])
-        self.assertEqual(self.segs("3조2교대"), ["график: 3 бригады, 2 смены"])
+        self.assertEqual(self.segs("주야 2교대"), ["посменно в 2 смены (дневная и ночная чередуются)"])
+        self.assertEqual(self.segs("3조2교대"), ["3 бригады на 2 смены (день, ночь и выходной по очереди)"])
         self.assertEqual(self.segs("4대보험, 주 5일"), ["4 вида обязательного страхования", "5 дней в неделю"])
 
     def test_every_digit_is_protected(self):
@@ -82,6 +82,16 @@ class ProtectTest(unittest.TestCase):
         self.assertTrue(protect.restore("Зарплата ⟦3 000 000 вон⟧", p.segments)[1])
         self.assertTrue(protect.restore("⟦3 500 000 вон⟧ ⟦010-1234-5678⟧", p.segments)[1])
         self.assertTrue(protect.restore("⟦3 000 000 вон⟧ ⟦010-1234-5678⟧ и 2 смены", p.segments)[1])
+        self.assertTrue(protect.restore("⟦3 000 000 вон⟧ ⟦010-1234-5678⟧ 문의", p.segments)[1])
+
+    def test_dropped_brackets_with_intact_content_are_fine(self):
+        p = protect.protect("주야 2교대, 4대보험")
+        text = "посменно в 2 смены (дневная и ночная чередуются), ⟦4 вида обязательного страхования⟧"
+        self.assertEqual(protect.restore(text, p.segments)[1], [])
+
+    def test_korean_address_inside_marks_is_fine(self):
+        p = protect.protect("근무지: 경기도 안산시 단원구 산단로 123")
+        self.assertEqual(protect.restore("Место работы: ⟦경기도 안산시 단원구 산단로 123⟧", p.segments)[1], [])
 
 
 class DictionaryTest(unittest.TestCase):
@@ -91,7 +101,7 @@ class DictionaryTest(unittest.TestCase):
             (dictionary.region, "서울 구로구", "Сеул, Куро-гу"),
             (dictionary.category, "생산직", "производство"),
             (dictionary.work_hours, "08:30 ~ 20:30", "08:30 – 20:30"),
-            (dictionary.work_hours, "주야 2교대", "2 смены (день/ночь)"),
+            (dictionary.work_hours, "주야 2교대", "посменно в 2 смены (дневная и ночная чередуются)"),
             (dictionary.work_hours, "오전 9시 ~ 오후 6시 30분 (휴게 1시간)", "9:00 – 18:30 (перерыв 1 ч)"),
             (dictionary.experience, "무관", "не требуется"),
             (dictionary.experience, "경력 1년 이상", "опыт от 1 года"),
@@ -159,7 +169,7 @@ class TranslatorTest(unittest.TestCase):
         # описание: первый показ — запрос, второй — из кеша
         ru = tr.job_ru(self.row, with_description=True)
         self.assertEqual(len(client.calls), 2)
-        for number in ("43", "F-4", "F-5", "F-6", "график: 3 бригады, 2 смены"):
+        for number in ("43", "F-4", "F-5", "F-6", "3 бригады на 2 смены (день, ночь и выходной по очереди)"):
             self.assertIn(number, ru["description"])
         self.assertNotIn("⟦", ru["description"])
         again = tr.job_ru(self.row, with_description=True)
@@ -227,7 +237,8 @@ class FakeSession:
 
 
 def _ok(texts):
-    return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": json.dumps(texts)}]}}]})
+    items = [{"id": i, "ru": t} for i, t in enumerate(texts, 1)]
+    return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": json.dumps(items)}]}}]})
 
 
 class GeminiClientTest(unittest.TestCase):
@@ -241,17 +252,24 @@ class GeminiClientTest(unittest.TestCase):
         self.assertTrue(url.endswith("/models/m1:generateContent"))
         self.assertEqual(headers["x-goog-api-key"], "KEY")
         self.assertNotIn("KEY", url)
-        self.assertEqual(json.loads(payload["contents"][0]["parts"][0]["text"]), ["가", "나"])
+        self.assertEqual(json.loads(payload["contents"][0]["parts"][0]["text"]),
+                         [{"id": 1, "ko": "가"}, {"id": 2, "ko": "나"}])
         self.assertIn("퇴직금", payload["systemInstruction"]["parts"][0]["text"])
 
-    def test_wrong_length_is_error(self):
-        with self.assertRaises(TranslationError):
-            self.client([_ok(["а"])]).translate(["가", "나"])
+    def test_skipped_item_is_none(self):
+        self.assertEqual(self.client([_ok(["а"])]).translate(["가", "나"]), ["а", None])
 
     def test_quota(self):
         body = {"error": {"message": "quota", "details": [{"retryDelay": "3600s"}]}}
         with self.assertRaises(QuotaError):
             self.client([FakeResponse(429, body)]).translate(["가"])
+
+    def test_next_model_when_first_is_busy(self):
+        busy = FakeResponse(503, {"error": {"message": "high demand"}})
+        c = GeminiClient("KEY", "m1, m2", min_interval=0, retries=1, session=FakeSession([busy, _ok(["а"])]))
+        self.assertEqual(c.translate(["가"]), ["а"])
+        self.assertTrue(c.session.requests[1][0].endswith("/models/m2:generateContent"))
+        self.assertEqual(c.model, "m2")
 
     def test_bad_key_and_model(self):
         with self.assertRaisesRegex(TranslationError, "ключ"):

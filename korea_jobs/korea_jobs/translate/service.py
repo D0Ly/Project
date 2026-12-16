@@ -18,7 +18,7 @@ from .hangul import has_hangul
 log = logging.getLogger(__name__)
 
 LANG = "ru"
-CACHE_VERSION = "1"        # поднять, если изменились правила перевода и кеш надо сбросить
+CACHE_VERSION = "2"        # поднять, если изменились правила перевода и кеш надо сбросить
 BATCH_ITEMS = 20
 BATCH_CHARS = 6000
 
@@ -80,7 +80,8 @@ class Translator:
             if problems:
                 # Вторая попытка, уже отдельным запросом.
                 try:
-                    clean2, problems2 = protect.restore(self.client.translate([g.text])[0], g.segments)
+                    again = self.client.translate([g.text])[0]
+                    clean2, problems2 = protect.restore(again, g.segments) if again else ("", ["нет ответа"])
                 except QuotaError:
                     raise
                 except TranslationError as exc:

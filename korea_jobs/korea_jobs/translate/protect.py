@@ -86,12 +86,14 @@ def _render(m: re.Match) -> str:
         return f"{fmt_int(_num(g['w1']))} вон"
     if kind == "shift":
         j, k = int(g["sj"]), int(g["sk"])
-        return (f"график: {j} {plural(j, 'бригада', 'бригады', 'бригад')}, "
-                f"{k} {plural(k, 'смена', 'смены', 'смен')}")
+        rest = " (день, ночь и выходной по очереди)" if (j, k) == (3, 2) else ""
+        return (f"{j} {plural(j, 'бригада', 'бригады', 'бригад')} на "
+                f"{k} {plural(k, 'смену', 'смены', 'смен')}{rest}")
     if kind == "shift2":
         n = int(g["s2"])
-        day_night = " (день/ночь)" if m.group(0).startswith("주야") else ""
-        return f"{n} смены{day_night}"
+        if n == 2:
+            return "посменно в 2 смены (дневная и ночная чередуются)"
+        return "посменно в 3 смены (утро, вечер, ночь чередуются)"
     if kind == "insurance":
         return "4 вида обязательного страхования"
     if kind == "weekdays":
@@ -135,14 +137,21 @@ def restore(translated: str, segments: list[str]) -> tuple[str, list[str]]:
     problems: list[str] = []
     found = Counter(_key(s) for s in _SEG_RE.findall(translated))
     expected = Counter(_key(s) for s in segments)
+    outside = _SEG_RE.sub(" ", translated)
     for seg, n in (expected - found).items():
-        problems.append(f"потеряно: {seg}" + (f" ×{n}" if n > 1 else ""))
+        # Модель иногда снимает скобки, не меняя содержимого: это не ошибка.
+        while n and seg in outside:
+            outside = outside.replace(seg, " ", 1)
+            n -= 1
+        if n:
+            problems.append(f"потеряно: {seg}" + (f" ×{n}" if n > 1 else ""))
     for seg, n in (found - expected).items():
         problems.append(f"лишнее: {seg}" + (f" ×{n}" if n > 1 else ""))
-    outside = _SEG_RE.sub(" ", translated)
     stray = re.findall(r"\d+", outside)
     if stray:
         problems.append("цифры вне защищённых мест: " + ", ".join(stray[:5]))
+    if re.search(r"[가-힣]", outside):
+        problems.append("остался корейский текст")
     clean = _SEG_RE.sub(lambda m: m.group(1), translated).replace(OPEN, "").replace(CLOSE, "")
     return clean, problems
 
