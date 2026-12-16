@@ -34,6 +34,13 @@ class RulesTest(unittest.TestCase):
         for title, category, expected in cases:
             self.assertEqual(directions.classify(title, category)[0], expected, title)
 
+    def test_words_inside_other_words(self):
+        # «장판» внутри «매장판매», «홀» в «홀검사», «타일» в «스타일»
+        self.assertEqual(directions.classify("[[매장판매.관리.급구함", "판매"), ("other", None))
+        self.assertEqual(directions.classify("PCB 홀검사 사원 모집", "생산직"), ("factory", None))
+        self.assertEqual(directions.classify("헤어 스타일리스트 모집", "미용")[0], "other")
+        self.assertEqual(directions.classify("식당 홀 직원 구함", "서비스직")[0], "food")
+
     def test_second_direction(self):
         self.assertEqual(directions.classify("거제 조선소 용접사 모집", "생산직"), ("shipyard", "factory"))
         self.assertEqual(directions.classify("양돈농장 관리자", "기타"), ("livestock", None))
