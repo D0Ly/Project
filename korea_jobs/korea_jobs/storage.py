@@ -71,6 +71,12 @@ class JobStore:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        # Поля, добавленные после этапа 1: дописываем в уже существующую базу.
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+        for column in ("direction", "direction2", "direction_source"):
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_direction ON jobs (direction)")
         self.conn.commit()
 
     def close(self) -> None:
@@ -113,10 +119,34 @@ class JobStore:
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
 
-    def latest(self, limit: int = 10) -> list[sqlite3.Row]:
+    def latest(self, limit: int = 10, direction: str | None = None) -> list[sqlite3.Row]:
+        """Последние вакансии; direction — код направления (основного или второго)."""
+        where, args = "", []
+        if direction:
+            where, args = "WHERE direction = ? OR direction2 = ?", [direction, direction]
         return self.conn.execute(
-            "SELECT * FROM jobs ORDER BY first_seen_at DESC, id DESC LIMIT ?", (limit,)
+            f"SELECT * FROM jobs {where} ORDER BY first_seen_at DESC, id DESC LIMIT ?", (*args, limit)
         ).fetchall()
+
+    # ---------- направления работ ----------
+
+    def set_direction(self, job_id: int, direction: str, direction2: str | None, source: str) -> None:
+        self.conn.execute(
+            "UPDATE jobs SET direction = ?, direction2 = ?, direction_source = ? WHERE id = ?",
+            (direction, direction2, source, job_id),
+        )
+        self.conn.commit()
+
+    def jobs_for_direction(self, all_rows: bool = False) -> list[sqlite3.Row]:
+        where = "" if all_rows else "WHERE direction IS NULL"
+        return self.conn.execute(f"SELECT * FROM jobs {where}").fetchall()
+
+    def jobs_by_direction_source(self, source: str) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM jobs WHERE direction_source = ?", (source,)).fetchall()
+
+    def direction_counts(self) -> dict[str, int]:
+        return {r[0] or "": r[1] for r in self.conn.execute(
+            "SELECT direction, COUNT(*) FROM jobs GROUP BY direction")}
 
     def get(self, source: str, source_id: str) -> sqlite3.Row | None:
         return self.conn.execute(

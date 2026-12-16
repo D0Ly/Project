@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 
+from . import directions
 from .config import load_settings
 from .http import PoliteSession
 from .sources import k114114
@@ -38,6 +39,12 @@ def translate_new(translator: Translator | None, limit: int | None = None) -> di
         return None
     if stats["texts"]:
         log.info("Переведено строк: %d из %d", stats["translated"], stats["texts"])
+    try:
+        asked = directions.classify_pending(translator.store, translator.client)
+        if asked:
+            log.info("Направление уточнено через Gemini: %d", asked)
+    except TranslationError as exc:
+        log.warning("Направления уточню позже: %s", exc)
     return stats
 
 
@@ -67,7 +74,11 @@ def _crawl(store: JobStore, http: PoliteSession, stats: dict[str, int], *, pages
                 stats["errors"] += 1
                 log.error("Вакансия %s: %s", item.source_id, exc)
                 continue
-            if store.save(job):
+            is_new = store.save(job)
+            saved = store.get(job.source, job.source_id)
+            main, second = directions.classify_row(saved)
+            store.set_direction(saved["id"], main or "other", second, "rules" if main else "default")
+            if is_new:
                 stats["new"] += 1
                 log.info("+ %s | %s | %s | %s", job.source_id, job.region, job.pay, job.title)
             else:
@@ -86,6 +97,7 @@ def print_job(row, ru: dict, *, original: bool = False) -> None:
     print(ru["title"])
     if original and ru["title"] != row["title"]:
         print(row["title"])
+    print(_line("Раздел:", " / ".join(filter(None, [ru["direction"], ru["direction2"]]))))
     print(_line("Регион:", ru["region"]) + f"    Отрасль: {ru['category'] or '-'}")
     print(_line("Оплата:", ru["pay"]) + f"    Часы: {ru['work_hours'] or '-'}")
     print(_line("Компания:", row["company"]))
@@ -109,9 +121,17 @@ def print_job(row, ru: dict, *, original: bool = False) -> None:
         print("! Часть текста осталась на корейском: переводчик не настроен (см. settings.example.ini).")
 
 
-def show(store: JobStore, limit: int, translator: Translator | None = None, *, original: bool = False) -> None:
+def show_directions(store: JobStore) -> None:
+    counts = store.direction_counts()
+    for code, ru in directions.DIRECTIONS.items():
+        print(f"{ru:<22}{counts.get(code, 0):>5}   {directions.DESCRIPTIONS[code]}")
+    print(f"{'Всего':<22}{store.count():>5}")
+
+
+def show(store: JobStore, limit: int, translator: Translator | None = None, *, original: bool = False,
+         direction: str | None = None) -> None:
     """Напечатать последние сохранённые вакансии по-русски (без запросов к переводчику)."""
-    rows = store.latest(limit)
+    rows = store.latest(limit, direction)
     if not rows:
         print("В базе пока нет вакансий.")
         return
@@ -186,6 +206,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="ничего не скачивать, показать последние N вакансий из базы (по умолчанию 10)")
     p.add_argument("--job", metavar="ID", default=None,
                    help="показать одну вакансию с описанием по-русски (описание переводится при первом показе)")
+    p.add_argument("--direction", metavar="РАЗДЕЛ", default=None,
+                   help="вместе с --show: только одно направление, например Завод, Стройка, Корабелка")
+    p.add_argument("--directions", action="store_true", help="сколько вакансий в каждом направлении")
+    p.add_argument("--classify", action="store_true",
+                   help="заново определить направления всех вакансий (после изменения правил)")
     p.add_argument("--ko", action="store_true", help="в --show и --job печатать и корейский оригинал")
     p.add_argument("--config", default="settings.ini", help="файл настроек перевода")
     p.add_argument("--translate", action="store_true",
@@ -208,10 +233,28 @@ def main(argv: list[str] | None = None) -> int:
         print(exc)
         return 2
 
-    if args.show is not None or args.job or args.translate or args.translate_test:
+    try:
+        direction = directions.parse(args.direction) if args.direction else None
+    except ValueError as exc:
+        print(exc)
+        return 2
+
+    if (args.show is not None or args.job or args.translate or args.translate_test
+            or args.directions or args.classify):
         store = JobStore(args.db)
         try:
             translator = build_translator(store, settings)
+            directions.classify_rules(store, all_rows=args.classify)
+            if args.classify:
+                try:
+                    asked = directions.classify_pending(store, translator.client)
+                except TranslationError as exc:
+                    print(f"Gemini не ответил, спорные вакансии остались в «Прочем»: {exc}")
+                else:
+                    print(f"Направление уточнено через Gemini: {asked}")
+            if args.directions or args.classify:
+                show_directions(store)
+                return 0
             if args.translate_test:
                 return translate_test(translator)
             if args.translate:
@@ -225,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.job:
                 return show_job(store, translator, args.job, original=args.ko)
-            show(store, args.show, translator, original=args.ko)
+            show(store, args.show, translator, original=args.ko, direction=direction)
         except TranslationError as exc:
             print(f"Перевод остановлен: {exc}")
             return 1
@@ -235,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
 
     http = PoliteSession(min_delay=args.delay, max_delay=args.delay_max or args.delay * 2)
     store = JobStore(args.db)
+    directions.classify_rules(store)  # вакансии, скачанные до появления направлений
     translator = None if args.no_translate else build_translator(store, settings)
     if translator is not None and translator.client is None:
         log.info("Ключ переводчика не задан: сохраняю без машинного перевода (см. settings.example.ini)")

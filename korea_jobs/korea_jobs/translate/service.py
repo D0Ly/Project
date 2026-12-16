@@ -12,6 +12,7 @@ import logging
 from typing import Any, Mapping
 
 from . import dictionary, protect
+from ..directions import DIRECTIONS
 from .gemini import DEFAULT_MODEL, GeminiClient, QuotaError, TranslationError
 from .hangul import has_hangul
 
@@ -170,6 +171,9 @@ class Translator:
             return hit[0]
 
         out: dict[str, Any] = {"source": row["source"], "source_id": row["source_id"], "url": row["url"]}
+        keys = row.keys() if hasattr(row, "keys") else ()
+        out["direction"] = DIRECTIONS.get(row["direction"] or "", "") if "direction" in keys else ""
+        out["direction2"] = DIRECTIONS.get(row["direction2"] or "", "") if "direction2" in keys else ""
         out["title"] = machine("title", row["title"], row["title"]) if has_hangul(row["title"]) else row["title"]
         for name in dictionary.FIELDS:
             value = row[name]
