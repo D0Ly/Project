@@ -1,14 +1,16 @@
 """Перевод вакансии целиком: словарь + машинный перевод + кеш в базе.
 
-Заголовки переводятся пачками сразу после парсинга. Описание по умолчанию
-переводится «лениво», при первом показе вакансии, и остаётся в кеше
-(настройка descriptions = lazy | eager).
+Заголовки и описания (descriptions = eager) переводятся пачками сразу после
+парсинга, методом publish: он же соблюдает дневной лимит (daily_jobs) и
+отмечает переведённые вакансии как готовые к показу в боте (jobs.ready_at).
+В режиме lazy описание переводится при первом показе и остаётся в кеше.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from . import dictionary, protect
@@ -37,6 +39,7 @@ class Translator:
         self.store = store
         self.client = client
         self.descriptions = descriptions
+        self.offline = False   # provider = none: публиковать без машинного перевода
 
     # ---------- машинный перевод с проверкой и кешем ----------
 
@@ -139,6 +142,63 @@ class Translator:
             stats["unverified"] = sum(1 for _, status in fresh.values() if status != "ok")
         return stats
 
+    # ---------- публикация в боте с дневным лимитом ----------
+
+    def is_translated(self, row: Mapping[str, Any], with_description: bool | None = None) -> bool:
+        """Всё, что нужно для показа в боте, уже есть в кеше переводов."""
+        if self.offline:
+            return True
+        if with_description is None:
+            with_description = self.descriptions == "eager"
+        fields = self._machine_fields(row, with_description)
+        return not self.store.missing_translations({text_key(t): t for t in fields})
+
+    def publish(self, daily_limit: int = 0, *, fresh_days: int | None = None,
+                descriptions: bool | None = None, now: datetime | None = None) -> dict[str, int]:
+        """Перевести самые свежие неопубликованные вакансии и открыть их в боте.
+
+        daily_limit — сколько вакансий в сутки (по часам этого компьютера) можно
+        опубликовать, 0 — без ограничения. Сверх лимита вакансии не переводятся
+        и не тратят запросы; на следующий день снова берутся самые свежие.
+        """
+        if descriptions is None:
+            descriptions = self.descriptions == "eager"
+        stats = {"published": 0, "texts": 0, "translated": 0, "waiting": 0, "over_limit": 0}
+        if getattr(self.store, "ready_backfill", False):
+            # Первое обновление: всё, что было переведено раньше, сразу видно в боте
+            # и в дневной лимит не входит.
+            old = [r["id"] for r in self.store.not_ready() if self.is_translated(r, descriptions)]
+            self.store.set_ready_as_first_seen(old)
+            self.store.ready_backfill = False
+        rows = self.store.not_ready(fresh_days)
+        if daily_limit > 0:
+            budget = max(0, daily_limit - self.store.count_ready_since(_local_midnight_utc(now)))
+            stats["over_limit"] = max(0, len(rows) - budget)
+            rows = rows[:budget]
+        if not rows:
+            return stats
+        if self.client is None and not self.offline:
+            stats["waiting"] = len(rows)
+            return stats
+        texts: list[str] = []
+        for row in rows:
+            fields = self._machine_fields(row, descriptions) if not self.offline else []
+            texts.extend(self.store.missing_translations({text_key(t): t for t in fields}))
+        texts = list(dict.fromkeys(texts))
+        stats["texts"] = len(texts)
+        try:
+            if texts:
+                self._machine(texts)
+        finally:
+            if texts:
+                fresh = self.store.get_translations([text_key(t) for t in texts])
+                stats["translated"] = len(fresh)
+            ready = [r["id"] for r in rows if self.is_translated(r, descriptions)]
+            self.store.set_ready(ready)
+            stats["published"] = len(ready)
+            stats["waiting"] = len(rows) - len(ready)
+        return stats
+
     # ---------- вакансия по-русски ----------
 
     def job_ru(self, row: Mapping[str, Any], *, with_description: bool = False,
@@ -200,6 +260,13 @@ class Translator:
         return {t: cached[text_key(t)] for t in texts if text_key(t) in cached}
 
 
+def _local_midnight_utc(now: datetime | None = None) -> str:
+    """Начало сегодняшних суток по часам компьютера, в UTC (как ready_at в базе)."""
+    local = (now or datetime.now()).astimezone()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
 def _check(translated: str | None, guarded: protect.Protected) -> tuple[str, list[str]]:
     """Проверка перевода: числа на месте, нет корейского, строки не склеены."""
     if not translated:
@@ -226,4 +293,6 @@ def build_translator(store, settings: Mapping[str, str]) -> Translator:
     if provider == "gemini" and key:
         client = GeminiClient(key, settings.get("gemini_model") or DEFAULT_MODEL,
                               min_interval=float(settings.get("min_interval") or 4.5))
-    return Translator(store, client, descriptions=(settings.get("descriptions") or "eager").lower())
+    translator = Translator(store, client, descriptions=(settings.get("descriptions") or "eager").lower())
+    translator.offline = provider == "none"
+    return translator

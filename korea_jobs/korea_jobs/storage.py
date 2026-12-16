@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .models import Job
@@ -66,17 +66,29 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _ago(**delta) -> str:
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat(timespec="seconds")
+
+
 class JobStore:
     def __init__(self, path: str | Path) -> None:
-        self.conn = sqlite3.connect(str(path))
+        # Базу одновременно открывают парсер (по расписанию) и бот: ждём, а не падаем.
+        self.conn = sqlite3.connect(str(path), timeout=60)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         # Поля, добавленные после этапа 1: дописываем в уже существующую базу.
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
         for column in ("direction", "direction2", "direction_source"):
             if column not in have:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+        # ready_at — когда вакансия переведена и попала в бота. Уже переведённые
+        # до этого обновления вакансии отметит Translator.publish (ready_backfill).
+        self.ready_backfill = "ready_at" not in have
+        if self.ready_backfill:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN ready_at TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_direction ON jobs (direction)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_ready ON jobs (ready_at)")
         self.conn.commit()
 
     def close(self) -> None:
@@ -119,15 +131,12 @@ class JobStore:
     def count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
 
-    def latest(self, limit: int = 10, direction: str | None = None,
-               places: list[tuple[str, str | None]] | None = None) -> list[sqlite3.Row]:
-        """Последние вакансии.
-
-        direction — код направления (основного или второго);
-        places — список (region1, region2 или None): вакансии из любого из этих мест.
-        """
+    @staticmethod
+    def _filter(direction: str | None = None, places: list[tuple[str, str | None]] | None = None,
+                *, ready: bool = False, fresh_days: int | None = None,
+                ready_after: str | None = None) -> tuple[str, list]:
         where: list[str] = []
-        args: list[str] = []
+        args: list = []
         if direction:
             where.append("(direction = ? OR direction2 = ?)")
             args += [direction, direction]
@@ -141,14 +150,76 @@ class JobStore:
                     parts.append("region1 = ?")
                     args.append(region1)
             where.append("(" + " OR ".join(parts) + ")" if parts else "0")
-        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        if ready:
+            where.append("ready_at IS NOT NULL")
+        if ready_after:
+            where.append("ready_at > ?")
+            args.append(ready_after)
+        if fresh_days:
+            where.append("last_seen_at >= ?")
+            args.append(_ago(days=fresh_days))
+        return ("WHERE " + " AND ".join(where)) if where else "", args
+
+    def latest(self, limit: int = 10, direction: str | None = None,
+               places: list[tuple[str, str | None]] | None = None, *, offset: int = 0,
+               ready: bool = False, fresh_days: int | None = None,
+               ready_after: str | None = None) -> list[sqlite3.Row]:
+        """Последние вакансии.
+
+        direction — код направления (основного или второго);
+        places — список (region1, region2 или None): вакансии из любого из этих мест;
+        ready — только переведённые (те, что показывает бот);
+        fresh_days — только те, что парсер видел на сайте за последние N дней;
+        ready_after — только ставшие готовыми позже этой отметки (для подписок).
+        """
+        clause, args = self._filter(direction, places, ready=ready, fresh_days=fresh_days,
+                                    ready_after=ready_after)
         return self.conn.execute(
-            f"SELECT * FROM jobs {clause} ORDER BY first_seen_at DESC, id DESC LIMIT ?", (*args, limit)
+            f"SELECT * FROM jobs {clause} ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*args, limit, offset),
         ).fetchall()
 
-    def region_counts(self) -> list[tuple[str | None, str | None, int]]:
+    def count_where(self, direction: str | None = None,
+                    places: list[tuple[str, str | None]] | None = None, **kw) -> int:
+        clause, args = self._filter(direction, places, **kw)
+        return self.conn.execute(f"SELECT COUNT(*) FROM jobs {clause}", args).fetchone()[0]
+
+    def max_ready_at(self, direction: str | None = None,
+                     places: list[tuple[str, str | None]] | None = None, **kw) -> str | None:
+        clause, args = self._filter(direction, places, **kw)
+        return self.conn.execute(f"SELECT MAX(ready_at) FROM jobs {clause}", args).fetchone()[0]
+
+    def region_counts(self, **kw) -> list[tuple[str | None, str | None, int]]:
+        clause, args = self._filter(**kw)
         return [tuple(r) for r in self.conn.execute(
-            "SELECT region1, region2, COUNT(*) FROM jobs GROUP BY region1, region2 ORDER BY 3 DESC")]
+            f"SELECT region1, region2, COUNT(*) FROM jobs {clause} GROUP BY region1, region2 ORDER BY 3 DESC",
+            args)]
+
+    # ---------- готовность к показу в боте ----------
+
+    def not_ready(self, fresh_days: int | None = None) -> list[sqlite3.Row]:
+        """Ещё не опубликованные в боте вакансии, свежие первыми."""
+        clause, args = self._filter(fresh_days=fresh_days)
+        clause = (clause + " AND" if clause else "WHERE") + " ready_at IS NULL"
+        return self.conn.execute(
+            f"SELECT * FROM jobs {clause} ORDER BY first_seen_at DESC, id DESC", args).fetchall()
+
+    def set_ready(self, job_ids: list[int], stamp: str | None = None) -> None:
+        # С микросекундами: подписки сравнивают ready_at строго «больше», а публикации
+        # могут идти чаще раза в секунду.
+        stamp = stamp or datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        self.conn.executemany("UPDATE jobs SET ready_at = ? WHERE id = ?", [(stamp, i) for i in job_ids])
+        self.conn.commit()
+
+    def set_ready_as_first_seen(self, job_ids: list[int]) -> None:
+        self.conn.executemany("UPDATE jobs SET ready_at = first_seen_at WHERE id = ?", [(i,) for i in job_ids])
+        self.conn.commit()
+
+    def count_ready_since(self, since_utc: str) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM jobs WHERE ready_at >= ?", (since_utc,)).fetchone()[0]
+
+    def get_by_id(self, job_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
 
     # ---------- направления работ ----------
 
@@ -169,6 +240,17 @@ class JobStore:
     def direction_counts(self) -> dict[str, int]:
         return {r[0] or "": r[1] for r in self.conn.execute(
             "SELECT direction, COUNT(*) FROM jobs GROUP BY direction")}
+
+    def direction_counts_any(self, places: list[tuple[str, str | None]] | None = None, **kw) -> dict[str, int]:
+        """{код: число} по основному и второму направлению (для кнопок бота)."""
+        clause, args = self._filter(None, places, **kw)
+        out: dict[str, int] = {}
+        for column in ("direction", "direction2"):
+            for code, n in self.conn.execute(
+                    f"SELECT {column}, COUNT(*) FROM jobs {clause} GROUP BY {column}", args):
+                if code:
+                    out[code] = out.get(code, 0) + n
+        return out
 
     def get(self, source: str, source_id: str) -> sqlite3.Row | None:
         return self.conn.execute(
